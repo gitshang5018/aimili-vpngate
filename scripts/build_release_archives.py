@@ -21,6 +21,7 @@ RELEASE_FILES = [
     "proxy_server.py",
     "snapshot_utils.py",
     "auth_store.py",
+    "purity.py",
     "panel_access.py",
     "release_utils.py",
     "Dockerfile",

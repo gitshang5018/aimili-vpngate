@@ -88,6 +88,7 @@ class DualStackHTTPServer(ThreadingHTTPServer):
 
 import auth_store
 import panel_access
+import purity
 import vpn_utils
 import proxy_server
 import snapshot_utils
@@ -233,6 +234,8 @@ server_start_time = time.time()
 ip_enrichment_wakeup = threading.Event()
 verified_node_wakeup = threading.Event()
 connecting_node_id = ""
+purity_switch_attempted: set[str] = set()
+purity_switch_streak = 0
 
 IP_ENRICHMENT_FIELDS = (
     "owner",
@@ -248,6 +251,10 @@ IP_ENRICHMENT_FIELDS = (
     "ip_type_confidence",
     "ip_type_sources",
     "geo_country_short",
+    "purity_score",
+    "purity_label",
+    "purity_reasons",
+    "purity_checked_at",
 )
 
 class ConnectionCancelled(RuntimeError):
@@ -382,6 +389,8 @@ def load_ui_config() -> dict[str, Any]:
             "favorite_node_ids": [],
             "fav_fail_fallback": False,
             "discovery_countries": [],
+            "purity_min_score": 70,
+            "purity_strategy": "purity",
         }
         updated = False
         if auth_file.exists():
@@ -393,7 +402,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
+                for key in ["host", "port", "proxy_port", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "purity_min_score", "purity_strategy"]:
                     if key not in data:
                         updated = True
             except (OSError, ValueError, AttributeError) as exc:
@@ -431,6 +440,14 @@ def load_ui_config() -> dict[str, Any]:
             normalized_proxy_port = fallback_proxy_port
         if normalized_proxy_port != config.get("proxy_port"):
             config["proxy_port"] = normalized_proxy_port
+            updated = True
+
+        normalized_purity_min = bounded_int(config.get("purity_min_score"), 70, 0, 100)
+        if normalized_purity_min != config.get("purity_min_score"):
+            config["purity_min_score"] = normalized_purity_min
+            updated = True
+        if config.get("purity_strategy") not in ("purity", "balanced", "speed"):
+            config["purity_strategy"] = "purity"
             updated = True
 
         normalized_discovery_countries = normalize_discovery_countries(config.get("discovery_countries"))
@@ -599,6 +616,8 @@ def get_state() -> dict[str, Any]:
     state["favorite_node_ids"] = ui_cfg.get("favorite_node_ids", [])
     state["discovery_countries"] = normalize_discovery_countries(ui_cfg.get("discovery_countries"))
     state["fav_fail_fallback"] = False
+    state["purity_min_score"] = ui_cfg.get("purity_min_score", 70)
+    state["purity_strategy"] = ui_cfg.get("purity_strategy", "purity")
     
     return state
 
@@ -1704,6 +1723,37 @@ def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(nodes, key=display_key)
 
 
+def maybe_switch_for_impure_exit(info: dict[str, Any]) -> None:
+    """Switch away once per node if the verified exit is clearly impure.
+
+    Conservative by design: only hosting/proxy exits or purity < 40 trigger
+    a switch, at most 3 consecutive purity-driven switches, never in
+    fixed_ip mode. Runs the switch on a thread so enrichment is not blocked.
+    """
+    global purity_switch_streak
+    if not purity.exit_is_impure(info):
+        purity_switch_streak = 0
+        return
+    ui_cfg = load_ui_config()
+    if not ui_cfg.get("connection_enabled", True) or ui_cfg.get("routing_mode") == "fixed_ip":
+        return
+    node_id = active_openvpn_node_id
+    if not node_id or node_id in purity_switch_attempted:
+        return
+    if purity_switch_streak >= 3:
+        log_to_json("WARNING", "Purity", "连续纯净度切换已达 3 次，停止因纯净度自动切换")
+        return
+    purity_switch_attempted.add(node_id)
+    purity_switch_streak += 1
+    msg = (
+        f"出口 IP 纯净度不达标（类型 {info.get('ip_type') or 'unknown'}，"
+        f"纯净分 {info.get('purity_score', '未检测')}），自动切换节点"
+    )
+    print(f"[纯净度] {msg}", flush=True)
+    log_to_json("WARNING", "Purity", msg)
+    threading.Thread(target=auto_switch_node, daemon=True).start()
+
+
 def enrich_stored_nodes() -> int:
     """Enrich every listed IP, then merge only metadata into the latest state."""
     with lock:
@@ -1719,13 +1769,26 @@ def enrich_stored_nodes() -> int:
             break
         group = snapshot[offset:offset + 8]
         vpn_utils.enrich_ip_info(group)
-        by_id = {node["id"]: node for node in group if node.get("id") and node.get("ip_type")}
+        # Purity scoring: DNSBL/rDNS probes are cached 24h in purity.py and
+        # run with limited concurrency so enrichment is not slowed much.
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(purity.enrich_node_purity, group))
+        except Exception:
+            for node in group:
+                try:
+                    node.update(purity.score_node(node))
+                    node["purity_checked_at"] = int(time.time())
+                except Exception:
+                    pass
+        by_id = {node["id"]: node for node in group if node.get("id") and (node.get("ip_type") or "purity_score" in node)}
         with lock:
             if exit_ip and offset == 0:
                 latest = read_json(STATE_FILE, {})
                 info = {key: group[0][key] for key in ("ip", *IP_ENRICHMENT_FIELDS) if key in group[0]}
                 if latest.get("proxy_ok") and latest.get("proxy_ip") == exit_ip and latest.get("exit_ip_info") != info:
                     set_state(exit_ip_info=info)
+                    maybe_switch_for_impure_exit(info)
             if not by_id:
                 continue
             current_nodes = read_nodes()
@@ -2106,7 +2169,7 @@ def auto_switch_node(attempt: int = 0) -> None:
         ]
         candidates = apply_routing_filters(candidates, ui_cfg)
             
-        candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+        candidates = purity.rank_candidates(candidates, ui_cfg)
         
     if candidates:
         next_node = candidates[0]
@@ -2419,7 +2482,7 @@ def connect_first_verified() -> None:
                 ready = [n for n in ready if n["id"] == cfg.get("fixed_node_id")]
             if not ready:
                 return
-            nid = min(ready, key=lambda n: (parse_int(n.get("latency_ms")) or 999999, n["id"]))["id"]
+            nid = purity.rank_candidates(ready, cfg)[0]["id"]
         tried.add(nid)
         try:
             connect_node(nid, automatic=True)
@@ -3188,6 +3251,12 @@ INDEX_HTML = r"""<!doctype html>
     .node-name { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
     .node-name::after { content: "›"; margin-left: 6px; color: #939fb2; }
     .node-address { font-size: 12px; font-weight: 400; color: #a5b2c6; overflow-wrap: anywhere; }
+    .purity-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent; width: fit-content; }
+    .purity-pure { background: rgba(16,185,129,.14); color: #34d399; border-color: rgba(16,185,129,.35); }
+    .purity-good { background: rgba(59,130,246,.14); color: #93c5fd; border-color: rgba(59,130,246,.35); }
+    .purity-fair { background: rgba(245,158,11,.14); color: #fbbf24; border-color: rgba(245,158,11,.35); }
+    .purity-poor { background: rgba(244,63,94,.14); color: #fb7185; border-color: rgba(244,63,94,.35); }
+    .purity-unknown { background: rgba(148,163,184,.12); color: #94a3b8; border-color: rgba(148,163,184,.3); }
     .switch-btn { min-width: 64px; background: #494dc1; color: white; }
     .switch-btn:hover:not(:disabled) { background: #5c60d4; }
     .switch-btn:disabled { background: transparent; border-color: #323b4c; }
@@ -3630,6 +3699,8 @@ INDEX_HTML = r"""<!doctype html>
       </select>
       <select id="ip_type_filter" aria-label="IP 类型"><option value="">全部 IP 类型</option><option value="residential">住宅 IP</option><option value="hosting">机房 IP</option></select>
       <label class="filter-check"><input id="favorites_only" type="checkbox">只看收藏</label>
+      <label class="filter-check"><input id="pure_only" type="checkbox">只看纯净住宅</label>
+      <select id="sort_mode" aria-label="排序方式"><option value="default">默认排序</option><option value="purity">纯净度优先</option><option value="latency">延迟优先</option></select>
       <button id="clear_filters" type="button" class="quiet" hidden>清除筛选</button>
     </div>
     <table class="node-table">
@@ -3778,6 +3849,18 @@ INDEX_HTML = r"""<!doctype html>
             </div>
           </div>
           
+          <div class="form-group" style="margin-bottom: 16px;">
+            <label class="form-label" for="net_purity_min_score">最低纯净分（自动选线门槛）</label>
+            <input type="number" id="net_purity_min_score" class="input-field" min="0" max="100" step="1" placeholder="70">
+          </div>
+          <div class="form-group" style="margin-bottom: 16px;">
+            <label class="form-label" for="net_purity_strategy">纯净度选线策略</label>
+            <select id="net_purity_strategy" class="input-field" style="background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-primary); outline: none; cursor: pointer; width: 100%; height: 40px; border-radius: 8px; padding: 0 12px;">
+              <option value="purity">纯净优先（先过门槛，再比纯净分）</option>
+              <option value="balanced">均衡（纯净度与速度加权）</option>
+              <option value="speed">速度优先（原延迟优先）</option>
+            </select>
+          </div>
           <div id="net_routing_warning" style="font-size: 12px; color: var(--text-secondary); line-height: 1.4; padding: 8px 12px; background: rgba(255, 255, 255, 0.02); border: 1px solid rgba(255, 255, 255, 0.05); border-radius: 6px; margin-top: 8px;">
             ℹ️ <strong>自动配置</strong>：全自动测试并选择最佳IP。在使用过程中，如果当前连接节点没有失效，将不再更换IP；如果当前节点失效，系统将立刻秒级自动漂移到其他最快的可用节点。
           </div>
@@ -4078,6 +4161,17 @@ function ipTypeLabel(node) {
   return translateIpType(node.ip_type);
 }
 
+function purityBadge(node) {
+  const score = node.purity_score;
+  if (score === undefined || score === null || score === "") {
+    return {cls: "purity-unknown", text: "纯净度未检测", title: "等待后台纯净度检测"};
+  }
+  const label = node.purity_label || (score >= 85 ? "纯净" : score >= 70 ? "良好" : score >= 50 ? "一般" : "差");
+  const cls = score >= 85 ? "purity-pure" : score >= 70 ? "purity-good" : score >= 50 ? "purity-fair" : "purity-poor";
+  const reasons = Array.isArray(node.purity_reasons) ? node.purity_reasons.join("；") : "";
+  return {cls, text: `纯净 ${score} · ${label}`, title: reasons || `纯净分 ${score}`};
+}
+
 const translateCountry = c => {
   const dict = {
     "Japan": "日本",
@@ -4302,8 +4396,29 @@ function getFilteredNodes() {
     if ($("favorites_only").checked && !favoriteIds.includes(n.id)) {
       return false;
     }
+    if ($("pure_only").checked) {
+      const score = Number(n.purity_score);
+      if (!Number.isFinite(score) || score < 70 || !["residential", "mobile"].includes(n.ip_type)) {
+        return false;
+      }
+    }
     return true;
   });
+}
+
+function sortFilteredNodes(list) {
+  const mode = $("sort_mode").value;
+  if (mode === "purity") {
+    return [...list].sort((a, b) =>
+      (Number(b.purity_score) || -1) - (Number(a.purity_score) || -1)
+      || (Number(a.latency_ms) || 999999) - (Number(b.latency_ms) || 999999));
+  }
+  if (mode === "latency") {
+    return [...list].sort((a, b) =>
+      (Number(a.latency_ms) || 999999) - (Number(b.latency_ms) || 999999)
+      || (Number(b.purity_score) || -1) - (Number(a.purity_score) || -1));
+  }
+  return list;
 }
 
 function nodeAddress(node) {
@@ -4324,7 +4439,8 @@ function renderConnection(activeNode) {
     title = "代理可用"; tone = "ok";
     if (state.proxy_ip && state.proxy_ip !== "-") {
       const report = state.exit_ip_info?.ip === state.proxy_ip ? state.exit_ip_info : null;
-      const info = report ? [report.owner, report.asn, ipTypeLabel(report)].filter(Boolean) : [];
+      const info = report ? [report.owner, report.asn, ipTypeLabel(report),
+        report.purity_score === undefined || report.purity_score === null ? "" : `纯净 ${report.purity_score} · ${report.purity_label || ""}`].filter(Boolean) : [];
       note = ["实际出口 IP " + state.proxy_ip, ...info].join(" · ");
     }
   } else if (state.active_openvpn_node_id && state.proxy_ok === false) {
@@ -4431,7 +4547,7 @@ function renderGatewayProbe() {
 function createNodeRow(id) {
   const row = document.createElement("tr");
   row.dataset.nodeId = id;
-  row.innerHTML = `<td><button type="button" class="node-link" data-action="detail" aria-haspopup="dialog"><span class="node-name"></span><span class="node-address"></span></button></td>
+  row.innerHTML = `<td><button type="button" class="node-link" data-action="detail" aria-haspopup="dialog"><span class="node-name"></span><span class="node-address"></span><span class="purity-badge purity-unknown"></span></button></td>
     <td><span class="badge"></span></td><td></td><td><button type="button" class="switch-btn" data-action="connect">切换</button><span class="current-marker" hidden>—</span></td>`;
   return row;
 }
@@ -4447,7 +4563,12 @@ function updateNodeRow(row, node) {
   const connect = row.querySelector(".switch-btn");
   const name = (state.favorite_node_ids || []).includes(node.id) ? `${country} ★` : country;
   setText(detail.firstElementChild, name);
-  setText(detail.lastElementChild, address);
+  setText(detail.children[1], address);
+  const purityEl = detail.children[2];
+  const purityInfo = purityBadge(node);
+  purityEl.className = "purity-badge " + purityInfo.cls;
+  setText(purityEl, purityInfo.text);
+  purityEl.title = purityInfo.title;
   detail.setAttribute("aria-label", `查看${country}节点 ${address} 的详情`);
   row.classList.toggle("active-row", Boolean(node.active));
   badge.className = "badge " + (node.active ? "available" : status);
@@ -4486,9 +4607,10 @@ function renderRows(page, emptyMessage) {
 }
 
 function renderList() {
-  const shown = getFilteredNodes();
+  const shown = sortFilteredNodes(getFilteredNodes());
   const filterCount = Number(listCountries.size > 0) + Number($("status_filter").value !== "all")
-    + Number(Boolean($("ip_type_filter").value)) + Number($("favorites_only").checked);
+    + Number(Boolean($("ip_type_filter").value)) + Number($("favorites_only").checked)
+    + Number($("pure_only").checked);
   setText($("filters_btn"), filterCount ? `筛选 (${filterCount})` : "筛选");
   $("filters_btn").classList.toggle("has-filters", Boolean(filterCount));
   $("clear_filters").hidden = !filterCount;
@@ -4527,6 +4649,8 @@ function renderNodeDetail() {
     ["状态", n.active ? "已连接" : translateStatus(busy ? "testing" : n.probe_status)],
     ["本机实测", n.latency_ms > 0 ? `${n.latency_ms} ms` : "暂无"],
     ["IP 位置", n.location], ["运营商", n.owner || n.as_name], ["ASN", n.asn], ["IP 类型", ipTypeLabel(n)],
+    ["纯净度", n.purity_score === undefined || n.purity_score === null ? "未检测" : `${n.purity_score} · ${n.purity_label || ""}`],
+    ["纯净度依据", Array.isArray(n.purity_reasons) ? n.purity_reasons.join("；") : ""],
     ["查询来源", (n.ip_type_sources || []).join("、")],
     ["查询说明", n.ip_type_reason === "last_known_metadata" ? "暂时无法查询，以上为上次的归属资料。" : ""],
     ["检测结果", n.probe_message],
@@ -4729,7 +4853,7 @@ document.addEventListener("keydown", event => {
     if (wasOpen) $("country_filter_button").focus();
   }
 });
-for (const id of ["ip_type_filter", "status_filter", "favorites_only"]) {
+for (const id of ["ip_type_filter", "status_filter", "favorites_only", "pure_only", "sort_mode"]) {
   $(id).onchange = () => { currentPage = 1; renderList(); };
 }
 $("filters_btn").onclick = () => {
@@ -4742,6 +4866,8 @@ $("clear_filters").onclick = () => {
   $("ip_type_filter").value = "";
   $("status_filter").value = "all";
   $("favorites_only").checked = false;
+  $("pure_only").checked = false;
+  $("sort_mode").value = "default";
   clearCountryFilter();
   $("filters_btn").focus();
 };
@@ -5091,6 +5217,8 @@ function openNetworkModal() {
     
     selectOptionCard('routing_mode', mode);
     selectOptionCard('routing_ip_type', ipType);
+    $("net_purity_min_score").value = state.purity_min_score ?? 70;
+    $("net_purity_strategy").value = state.purity_strategy || "purity";
   }
   
   populateRoutingCountries();
@@ -5114,7 +5242,14 @@ async function saveNetwork(e) {
   const routingMode = $("net_routing_mode").value;
   const forceCountry = $("net_force_country").value;
   const routingIpType = $("net_routing_ip_type").value;
-  
+  const purityMinScore = parseInt($("net_purity_min_score").value);
+  const purityStrategy = $("net_purity_strategy").value;
+  if (isNaN(purityMinScore) || purityMinScore < 0 || purityMinScore > 100) {
+    errorDivEl.textContent = "最低纯净分必须是 0 至 100 的整数";
+    errorDivEl.style.display = "block";
+    return;
+  }
+
   if (isNaN(proxyPort) || proxyPort < 1024 || proxyPort > 65535) {
     errorDivEl.textContent = "代理出站端口范围必须在 1024 至 65535 之间";
     errorDivEl.style.display = "block";
@@ -5149,7 +5284,9 @@ async function saveNetwork(e) {
         proxy_port: proxyPort,
         routing_mode: routingMode,
         force_country: forceCountry,
-        routing_ip_type: routingIpType
+        routing_ip_type: routingIpType,
+        purity_min_score: purityMinScore,
+        purity_strategy: purityStrategy
       })
     }, 25000);
     const data = await readJsonResponse(res, "保存代理设置失败");
@@ -5689,10 +5826,11 @@ class Handler(BaseHTTPRequestHandler):
     def uses_https(self) -> bool:
         if not UI_TRUST_LOOPBACK_PROXY:
             return False
-        address = ipaddress.ip_address(self.client_address[0])
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        return address.is_loopback and self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+        # Trust X-Forwarded-Proto from the reverse proxy even when it is not
+        # on loopback (e.g. an external OpenResty/Lucky proxy terminating
+        # HTTPS for a public domain and forwarding plain HTTP here). The
+        # Origin host/port are still checked in request_origin_allowed().
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
     def request_origin_allowed(self) -> bool:
         if self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
@@ -6164,7 +6302,18 @@ class Handler(BaseHTTPRequestHandler):
                 routing_mode = str(payload.get("routing_mode") or "auto").strip()
                 force_country = normalize_routing_country(payload.get("force_country"), read_nodes())
                 routing_ip_type = str(payload.get("routing_ip_type") or "all").strip()
-                
+                purity_strategy = str(payload.get("purity_strategy") or "purity").strip()
+                try:
+                    purity_min_score = int(payload.get("purity_min_score", 70))
+                    if not (0 <= purity_min_score <= 100):
+                        raise ValueError()
+                except (TypeError, ValueError):
+                    self.send_json({"ok": False, "error": "最低纯净分必须是 0 至 100 的整数"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if purity_strategy not in ("purity", "balanced", "speed"):
+                    self.send_json({"ok": False, "error": "无效的纯净度选线策略"}, HTTPStatus.BAD_REQUEST)
+                    return
+
                 try:
                     new_proxy_port_int = int(new_proxy_port)
                     if not (1024 <= new_proxy_port_int <= 65535):
@@ -6198,6 +6347,8 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg["routing_mode"] = routing_mode
                 ui_cfg["force_country"] = force_country
                 ui_cfg["routing_ip_type"] = routing_ip_type
+                ui_cfg["purity_min_score"] = purity_min_score
+                ui_cfg["purity_strategy"] = purity_strategy
                 if routing_mode == "favorites":
                     ui_cfg["fav_fail_fallback"] = False
                 if routing_mode == "fixed_ip":
